@@ -1,10 +1,9 @@
-use std::sync::Arc;
+use std::time::Duration;
 
 use isideload::{
-    anisette::{AnisetteClientInfo, AnisetteDataGenerator, remote_v3::RemoteV3AnisetteProvider},
-    auth::{
-        apple_account::{AppToken, AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
-        grandslam::GrandSlam,
+    anisette::{AnisetteClientInfo, remote_v3::RemoteV3AnisetteProvider},
+    auth::apple_account::{
+        AppToken, AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse,
     },
     dev::{developer_session::DeveloperSession, teams::TeamsApi},
     util::keyring_storage::KeyringStorage,
@@ -13,7 +12,7 @@ use keyring::Entry;
 use rootcause::prelude::*;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::{RwLock, oneshot};
+use tokio::sync::oneshot;
 
 use crate::{
     AppState,
@@ -57,19 +56,51 @@ pub enum TfaAnswer {
     Cancel,
 }
 
+const ANISETTE_SERVERS: [&str; 3] = [
+    "https://new.ani.sidestore.io",
+    "https://ani.iloader.app",
+    "https://mac-ani.jkcoxson.com",
+];
+const ANISETTE_TIMEOUT: Duration = Duration::from_secs(20);
+
 fn client_info() -> AnisetteClientInfo {
     AnisetteClientInfo {
-        client_info: "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
-            .to_string(),
-        user_agent: "akd/1.0 CFNetwork/811.5.4".to_string(),
+        client_info:
+            "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+                .to_string(),
+        user_agent: "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0".to_string(),
     }
 }
 
-fn anisette() -> Result<RemoteV3AnisetteProvider, Report> {
-    Ok(RemoteV3AnisetteProvider::default()?
+async fn connect_via(url: &str, email: &str) -> Result<AppleAccount, Report> {
+    let provider = RemoteV3AnisetteProvider::default_provider()?
+        .set_url(url)
         .set_serial_number("0".to_string())
         .set_storage(Box::new(KeyringStorage::new(SERVICE.to_string())))
-        .set_client_info_override(Some(client_info())))
+        .set_client_info_override(Some(client_info()));
+    let mut account = AppleAccount::builder(email)
+        .anisette_provider(provider)
+        .build()
+        .await?;
+    let grandslam = account.grandslam_client.clone();
+    account
+        .anisette_generator
+        .get_anisette_data(grandslam)
+        .await?;
+    Ok(account)
+}
+
+async fn connect(email: &str) -> Result<AppleAccount, Report> {
+    let mut last = report!("no anisette servers").into_dynamic();
+    for url in ANISETTE_SERVERS {
+        match tokio::time::timeout(ANISETTE_TIMEOUT, connect_via(url, email)).await {
+            Ok(Ok(account)) => return Ok(account),
+            Ok(Err(e)) => last = e,
+            Err(_) => last = report!("anisette server {url} did not answer").into_dynamic(),
+        }
+        tracing::warn!("anisette server {url} failed: {last}");
+    }
+    Err(last)
 }
 
 fn session_entry() -> AppResult<Entry> {
@@ -93,8 +124,7 @@ fn clear_session() {
 async fn restore() -> Option<Session> {
     let json = session_entry().ok()?.get_password().ok()?;
     let stored: StoredSession = serde_json::from_str(&json).ok()?;
-    let generator = AnisetteDataGenerator::new(Arc::new(RwLock::new(anisette().ok()?)));
-    let gs = GrandSlam::new(client_info(), false, None).await.ok()?;
+    let account = connect(&stored.email).await.ok()?;
     let mut dev = DeveloperSession::new(
         AppToken {
             token: stored.token,
@@ -102,8 +132,8 @@ async fn restore() -> Option<Session> {
             expiry: stored.expiry,
         },
         stored.adsid,
-        Arc::new(gs),
-        generator,
+        account.grandslam_client.clone(),
+        account.anisette_generator.clone(),
     );
     match dev.list_teams().await {
         Ok(teams) if !teams.is_empty() => Some(Session {
@@ -114,7 +144,10 @@ async fn restore() -> Option<Session> {
         Ok(_) => None,
         Err(e) => {
             tracing::warn!("stored session rejected: {e}");
-            clear_session();
+            let kind = AppError::from_report("auth", e).kind;
+            if !matches!(kind, "network" | "appleDown") {
+                clear_session();
+            }
             None
         }
     }
@@ -166,9 +199,10 @@ pub async fn login(
         }
     };
 
-    let provider = anisette().map_err(|e| AppError::from_report("anisette", e))?;
-    let mut account = AppleAccount::builder(&email)
-        .anisette_provider(provider)
+    let mut account = connect(&email)
+        .await
+        .map_err(|e| AppError::from_report("anisette", e))?;
+    account
         .login(&password, tfa)
         .await
         .map_err(|e| AppError::from_report("auth", e))?;

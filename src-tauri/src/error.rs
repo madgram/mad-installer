@@ -18,8 +18,12 @@ impl AppError {
     pub fn from_report(kind: &'static str, report: impl std::fmt::Display) -> Self {
         let message = report.to_string();
         let lower = message.to_lowercase();
-        let kind = if lower.contains("-22406") || lower.contains("incorrect") && lower.contains("password") {
+        let kind = if lower.contains("-22406") || lower.contains("-20970") || lower.contains("incorrect") && lower.contains("password") {
             "badPassword"
+        } else if lower.contains("-20209") {
+            "accountLocked"
+        } else if lower.contains("gsa.apple.com") && lower.contains("server error") {
+            "appleDown"
         } else if lower.contains("maximum number of app ids") || lower.contains("9401") || lower.contains("app id limit") {
             "appIdLimit"
         } else if lower.contains("maximum number of apps") || lower.contains("3 apps") {

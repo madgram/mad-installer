@@ -14,7 +14,7 @@ use crate::error::{AppError, AppResult};
 
 pub const REPO: &str = "madgram/mad-iOS";
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct GhAsset {
     name: String,
     size: u64,
@@ -22,7 +22,7 @@ struct GhAsset {
     digest: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct GhRelease {
     tag_name: String,
     name: Option<String>,
@@ -97,22 +97,161 @@ fn version_from(asset: &str, tag: &str) -> String {
         .unwrap_or_else(|| tag.trim_start_matches('v').to_string())
 }
 
-#[tauri::command]
-pub async fn list_releases(app: AppHandle) -> AppResult<Vec<Release>> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=50");
-    let resp = http()?
+const LIST_TTL: Duration = Duration::from_secs(600);
+const LIST_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn net(e: reqwest::Error) -> AppError {
+    AppError::new("network", e.to_string())
+}
+
+async fn get_ok(client: &reqwest::Client, url: &str) -> AppResult<reqwest::Response> {
+    let resp = client
         .get(url)
-        .header("Accept", "application/vnd.github+json")
+        .timeout(LIST_TIMEOUT)
         .send()
         .await
-        .map_err(|e| AppError::new("network", e.to_string()))?;
+        .map_err(net)?;
     if !resp.status().is_success() {
         return Err(AppError::new("github", format!("HTTP {}", resp.status())));
     }
-    let releases: Vec<GhRelease> = resp
+    Ok(resp)
+}
+
+async fn fetch_api(client: &reqwest::Client) -> AppResult<Vec<GhRelease>> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=50");
+    get_ok(client, &url)
+        .await?
         .json()
         .await
-        .map_err(|e| AppError::new("github", e.to_string()))?;
+        .map_err(|e| AppError::new("github", e.to_string()))
+}
+
+fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let from = text.find(start)? + start.len();
+    let len = text[from..].find(end)?;
+    Some(&text[from..from + len])
+}
+
+async fn fetch_web_asset(client: &reqwest::Client, tag: &str) -> AppResult<Option<GhAsset>> {
+    let page = format!("https://github.com/{REPO}/releases/expanded_assets/{tag}");
+    let html = get_ok(client, &page).await?.text().await.map_err(net)?;
+    let prefix = format!("/releases/download/{tag}/");
+    let Some(name) = html
+        .split(&prefix)
+        .skip(1)
+        .filter_map(|part| part.split('"').next())
+        .find(|name| name.starts_with("mad-") && name.ends_with(".ipa"))
+    else {
+        return Ok(None);
+    };
+    let row = &html[html.find(&format!("{prefix}{name}")).unwrap_or(0)..];
+    let row = row.split("</li>").next().unwrap_or(row);
+    let digest = between(row, "sha256:", "<")
+        .filter(|d| d.len() == 64 && d.chars().all(|c| c.is_ascii_hexdigit()))
+        .map(|d| format!("sha256:{d}"));
+    let url = format!("https://github.com/{REPO}{prefix}{name}");
+    let head = client
+        .head(&url)
+        .timeout(LIST_TIMEOUT)
+        .send()
+        .await
+        .map_err(net)?;
+    let size = head
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .filter(|_| head.status().is_success())
+        .ok_or_else(|| AppError::new("github", "no asset size"))?;
+    Ok(Some(GhAsset {
+        name: name.to_string(),
+        size,
+        browser_download_url: url,
+        digest,
+    }))
+}
+
+async fn fetch_web(client: &reqwest::Client) -> AppResult<Vec<GhRelease>> {
+    let feed_url = format!("https://github.com/{REPO}/releases.atom");
+    let latest_url = format!("https://github.com/{REPO}/releases/latest");
+    let (feed, latest) = futures::join!(get_ok(client, &feed_url), get_ok(client, &latest_url));
+    let feed = feed?.text().await.map_err(net)?;
+    let latest = latest?
+        .url()
+        .path_segments()
+        .and_then(|mut s| s.next_back())
+        .unwrap_or_default()
+        .to_string();
+    let entries: Vec<(String, Option<String>, Option<String>)> = feed
+        .split("<entry>")
+        .skip(1)
+        .filter_map(|e| {
+            Some((
+                between(e, "/releases/tag/", "\"")?.to_string(),
+                between(e, "<title>", "</title>").map(str::to_string),
+                between(e, "<updated>", "</updated>").map(str::to_string),
+            ))
+        })
+        .collect();
+    let latest_at = entries.iter().position(|(tag, _, _)| *tag == latest).unwrap_or(0);
+    let assets =
+        futures::future::try_join_all(entries.iter().map(|(tag, _, _)| fetch_web_asset(client, tag)))
+            .await?;
+    let list: Vec<GhRelease> = entries
+        .into_iter()
+        .zip(assets)
+        .enumerate()
+        .map(|(i, ((tag_name, name, published_at), asset))| GhRelease {
+            tag_name,
+            name,
+            published_at,
+            prerelease: i < latest_at,
+            draft: false,
+            assets: asset.into_iter().collect(),
+        })
+        .collect();
+    if list.iter().all(|r| r.assets.is_empty()) {
+        return Err(AppError::new("github", "no releases on the web page"));
+    }
+    Ok(list)
+}
+
+fn read_list(path: &Path, max_age: Option<Duration>) -> Option<Vec<GhRelease>> {
+    if let Some(max_age) = max_age {
+        let age = std::fs::metadata(path).ok()?.modified().ok()?.elapsed().ok()?;
+        if age > max_age {
+            return None;
+        }
+    }
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+async fn load_list(path: &Path) -> AppResult<Vec<GhRelease>> {
+    if let Some(list) = read_list(path, Some(LIST_TTL)) {
+        return Ok(list);
+    }
+    let client = http()?;
+    let fetched = match fetch_api(&client).await {
+        Ok(list) => Ok(list),
+        Err(e) => {
+            tracing::warn!("releases api failed: {e}");
+            fetch_web(&client).await
+        }
+    };
+    match fetched {
+        Ok(list) => {
+            if let Ok(json) = serde_json::to_vec(&list) {
+                let _ = std::fs::write(path, json);
+            }
+            Ok(list)
+        }
+        Err(e) => read_list(path, None).ok_or(e),
+    }
+}
+
+#[tauri::command]
+pub async fn list_releases(app: AppHandle) -> AppResult<Vec<Release>> {
+    let releases = load_list(&cache_dir(&app)?.join("releases.json")).await?;
     let dir = cache_dir(&app)?;
     let mut out = Vec::new();
     for r in releases.into_iter().filter(|r| !r.draft) {

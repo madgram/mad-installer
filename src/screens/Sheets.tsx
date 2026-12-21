@@ -5,6 +5,11 @@ import { Button, Emoji, Sheet, Toggle } from "../components/ui";
 
 const friendly = (e: AppError) => t.errors[e.kind] ?? t.errors.unknown;
 
+const loginError = (e: AppError) => {
+  const reason = e.message.match(/Auth error -?\d+: .+/)?.[0];
+  return e.kind === "auth" && reason ? `${friendly(e)}. ${reason}` : friendly(e);
+};
+
 export function LoginSheet({
   open,
   tfa,
@@ -43,7 +48,7 @@ export function LoginSheet({
       onSuccess(info);
     } catch (err) {
       const ae = asError(err);
-      if (!/cancel|abort/i.test(ae.message)) setError(friendly(ae));
+      if (!/cancel|abort/i.test(ae.message)) setError(loginError(ae));
       onTfaDone();
     } finally {
       setBusy(false);

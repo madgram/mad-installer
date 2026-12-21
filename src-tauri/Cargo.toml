@@ -1,6 +1,6 @@
 [package]
 name = "mad-installer"
-version = "1.0.1"
+version = "1.0.2"
 description = "mad installer"
 authors = ["yar2slav"]
 license = "MIT"
@@ -20,7 +20,7 @@ tauri-plugin-process = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 idevice = { version = "0.1.68", default-features = false, features = ["usbmuxd", "ring", "pair", "afc", "installation_proxy"] }
-isideload = { version = "0.5.2" }
+isideload = { version = "0.6.4" }
 apple-codesign-quick = "0.1.0"
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "linux-native-sync-persistent"] }
 reqwest = { version = "0.13.2", default-features = false, features = ["json", "stream", "rustls-no-provider", "http2"] }
@@ -29,7 +29,7 @@ tokio = { version = "1.49", features = ["rt-multi-thread", "macros", "sync", "fs
 futures = "0.3"
 futures-util = "0.3"
 plist = "1.8"
-rootcause = "0.12"
+rootcause = "0.13"
 tracing = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
